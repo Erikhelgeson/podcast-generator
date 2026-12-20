@@ -3,3 +3,6 @@
 /previews/
 /.secrets/
 /podcast.log
+/episodes/
+/.podcast/
+__pycache__/
