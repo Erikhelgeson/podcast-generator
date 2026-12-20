@@ -15,7 +15,7 @@ else:  # run.sh invokes this file directly.
 
 # --- YOUR LOGIN & API DETAILS ---
 EMAIL_ADDRESS = "erikrhelgeson@gmail.com"  # Replace with your podcast email
-APP_PASSWORD = "sypz mrlg btsy drbu"          # Replace with your App Password
+APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")                # Replace with your OpenAI API Key
 
 # Initialize OpenAI

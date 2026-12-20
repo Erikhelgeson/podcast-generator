@@ -1,3 +1,4 @@
 .env
 .audio-deps/
 /previews/
+/.secrets/
