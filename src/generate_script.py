@@ -86,7 +86,8 @@ def get_country_of_the_day(day):
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".podcast"
-OUTPUT = ROOT / "episodes"
+LIBRARY = Path.home() / "Documents" / "Personal" / "Daily podcasts"
+KEEP_EPISODES = 3
 RETRIES = ((6, 15), (6, 45), (7, 15), (7, 45), (8, 0))
 
 
@@ -100,9 +101,12 @@ def save_state(state):
     save(STATE / "history.json", json.dumps(state, indent=2))
 
 
-def files(day):
+def files(day, folder=None):
+    # Keep drafts and audio in progress private until the MP3 passes validation.
+    if folder is None:
+        folder = STATE
     stamp = day.strftime("%Y_%m_%d")
-    return OUTPUT / f"podcast_script_{stamp}.txt", OUTPUT / f"podcast_{stamp}.mp3"
+    return folder / f"podcast_script_{stamp}.txt", folder / f"podcast_{stamp}.mp3"
 
 
 def playable(path):
@@ -152,6 +156,7 @@ def finish(state):
     state["start"] = draft["next"]
     state["processed"].extend(draft["ids"])
     state["completed"] = draft["day"]
+    state.setdefault("episodes", []).append(draft["day"])
     if draft["flags"]["uids"]:
         state["pending"].append(draft["flags"])
     save_state(state)
@@ -183,12 +188,17 @@ def run(day, transition=False):
     if draft and playable(files(date.fromisoformat(draft["day"]))[1]):
         finish(state)
     script, audio = files(day)
-    if playable(audio):
+    if (state.get("completed") == day.isoformat() and not audio.exists()
+            and playable(files(day, LIBRARY)[1])):
+        print(f"Verified published {day} MP3. Skipping generation.")
+    elif playable(audio):
         print(f"Verified existing {day} MP3. Skipping generation.")
     else:
         restoring = state.get("completed") == day.isoformat()
         if restoring and not script.exists():
-            raise RuntimeError("Completed episode and script both missing")
+            script = files(day, LIBRARY)[0]
+            if not script.is_file() or script.is_symlink():
+                raise RuntimeError("Completed episode and script both missing")
         if not restoring and (state.get("draft", {}).get("day") != day.isoformat() or not script.exists()):
             prepare(day, transition, state)
         print(f"Rendering {audio.name}")
@@ -198,6 +208,7 @@ def run(day, transition=False):
         print(f"Validated {audio.name}. Estimated audio cost USD {cost:.4f}")
         if not restoring:
             finish(state)
+    publish(state)
     acknowledge(state)
 
 
@@ -218,18 +229,31 @@ def notify():
         log("Could not deliver macOS notification.")
 
 
-def cleanup(day):
-    # Preserve the most recent four calendar days, and touch only our outputs.
-    try:
-        for path in OUTPUT.iterdir():
-            match = re.fullmatch(r"podcast_(?:script_)?(\d{4}_\d{2}_\d{2})\.(?:txt|mp3)", path.name)
-            if not match:
-                continue
-            stamp = datetime.strptime(match[1], "%Y_%m_%d").date()
-            if stamp < day - timedelta(days=3) and path in files(stamp) and path.is_file():
-                path.unlink()
-    except (OSError, ValueError) as exc:
-        log(f"Skipping cleanup ({type(exc).__name__}).")
+def publish(state):
+    # launchd can access known files even when macOS denies directory listings.
+    # The ledger also remembers unfinished deliveries across retries and outages.
+    days = sorted({date.fromisoformat(d) for d in state.get("episodes", [])})
+    for day in reversed(days[-KEEP_EPISODES:]):
+        for source, target in zip(files(day), files(day, LIBRARY)):
+            if source.is_symlink() or target.is_symlink():
+                raise RuntimeError("Unexpected link in episode path")
+            if source.exists():
+                if target.exists():
+                    raise FileExistsError(target)
+                source.rename(target)
+            if not target.is_file() or not target.stat().st_size:
+                raise RuntimeError("Missing published episode file")
+
+    # Retire older pairs only after all retained pairs are in place. If interrupted,
+    # the ledger still contains the old dates and the next run resumes cleanup.
+    for day in days[:-KEEP_EPISODES]:
+        for path in (*files(day, LIBRARY), *files(day)):
+            if not path.is_symlink():
+                path.unlink(missing_ok=True)
+    if len(days) > KEEP_EPISODES:
+        state["episodes"] = [d.isoformat() for d in days[-KEEP_EPISODES:]]
+        save_state(state)
+        log(f"Retired {len(days) - KEEP_EPISODES} older episode(s)")
 
 
 def scheduled(day, transition=False):
@@ -238,7 +262,6 @@ def scheduled(day, transition=False):
         try:
             log(f"Starting episode for {day}")
             run(day, transition)
-            cleanup(day)
             log(f"Episode for {day} complete")
             return 0
         except Exception as exc:
@@ -269,7 +292,6 @@ def main():
         parser.error("Transition is restricted to December 20, 2026")
     os.umask(0o077)
     STATE.mkdir(exist_ok=True)
-    OUTPUT.mkdir(exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -125,8 +125,10 @@ class RunTests(unittest.TestCase):
         folder = TemporaryDirectory(dir=podcast.ROOT)
         self.addCleanup(folder.cleanup)
         root = Path(folder.name)
-        for key in ("STATE", "OUTPUT"):
-            change = patch.object(podcast, key, root)
+        library = root / "Daily podcasts"
+        library.mkdir()
+        for key, path in (("STATE", root), ("LIBRARY", library)):
+            change = patch.object(podcast, key, path)
             change.start()
             self.addCleanup(change.stop)
         for name in ("OpenAI", "fetch_sports_news", "current_leader", "draft_episode",
@@ -201,11 +203,61 @@ class RunTests(unittest.TestCase):
         self.notify.assert_called_once()
         self.render_audio.assert_not_called()
 
-    def test_cleanup_ignores_unrelated_files(self):
-        unrelated = podcast.OUTPUT / "music.mp3"
+    def test_three_completed_pairs_across_gaps_months_and_repeats(self):
+        unrelated = podcast.LIBRARY / "music.mp3"
         unrelated.touch()
-        old = podcast.files(DAY - timedelta(days=4))[1]
-        old.touch()
-        podcast.cleanup(DAY)
-        self.assertTrue(unrelated.exists())
-        self.assertFalse(old.exists())
+        days = []
+        for offset in (0, 1, 2, 3, 21, 60, 61):
+            day = DAY + timedelta(days=offset)
+            days.append(day)
+            podcast.run(day)
+            podcast.run(day)
+            expected = {p for d in days[-3:] for p in podcast.files(d, podcast.LIBRARY)}
+            self.assertEqual(set(podcast.LIBRARY.iterdir()), expected | {unrelated})
+            self.assertFalse(any(podcast.STATE.glob("podcast_*")))
+        self.assertEqual(self.render_audio.call_count, len(days))
+
+    def test_publication_failure_keeps_three_pairs_and_retries_without_rendering(self):
+        for offset in range(3):
+            podcast.run(DAY + timedelta(days=offset))
+        before = set(podcast.LIBRARY.iterdir())
+        day = DAY + timedelta(days=3)
+        with patch.object(Path, "rename", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                podcast.run(day)
+        self.assertEqual(set(podcast.LIBRARY.iterdir()), before)
+        self.assertTrue(all(p.exists() for p in podcast.files(day)))
+        podcast.run(day)
+        self.assertEqual(self.render_audio.call_count, 4)
+        self.assertEqual(len(list(podcast.LIBRARY.iterdir())), 6)
+        self.assertTrue(all(p.exists() for p in podcast.files(day, podcast.LIBRARY)))
+
+    def test_restore_missing_audio_from_published_script(self):
+        podcast.run(DAY)
+        audio = podcast.files(DAY, podcast.LIBRARY)[1]
+        audio.unlink()
+        podcast.run(DAY)
+        self.assertTrue(self.playable(audio))
+        self.draft_episode.assert_called_once()
+        self.assertEqual(self.render_audio.call_count, 2)
+
+    def test_cleanup_resumes_after_partial_deletion(self):
+        for offset in range(3):
+            podcast.run(DAY + timedelta(days=offset))
+        script, audio = podcast.files(DAY, podcast.LIBRARY)
+        day = DAY + timedelta(days=3)
+        unlink = Path.unlink
+
+        def interrupt(path, **kwargs):
+            if path == audio:
+                raise PermissionError()
+            unlink(path, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(PermissionError):
+            podcast.run(day)
+        self.assertFalse(script.exists())
+        self.assertTrue(audio.exists())
+        podcast.run(day)
+        self.assertFalse(audio.exists())
+        self.assertEqual(self.render_audio.call_count, 4)
+        self.assertEqual(len(list(podcast.LIBRARY.iterdir())), 6)

@@ -136,14 +136,15 @@ class EpisodeTests(unittest.TestCase):
                 httpx.Client(transport=httpx.MockTransport(fake_service)) as http, \
                 patch.object(podcast, "OpenAI", return_value=OpenAI(api_key="offline", http_client=http)), \
                 patch.object(podcast, "STATE", Path(home)), \
-                patch.object(podcast, "OUTPUT", Path(home)), \
+                patch.object(podcast, "LIBRARY", Path(home) / "Daily podcasts"), \
                 patch.object(podcast, "collect", return_value=(
                     {"1": "METADATA_SOURCE: NPR\nVote", "2": "Second source"}, {"uids":[]}, False)), \
                 patch.object(podcast, "fetch_sports_news", return_value=["Reds win"]), \
                 patch.object(podcast, "get_country_of_the_day", return_value=COUNTRY), \
                 patch.object(podcast, "current_leader", return_value="Chancellor Example"):
+            folder = podcast.LIBRARY
+            folder.mkdir()
             podcast.run(DAY)
-            folder = Path(home)
             script = next(folder.glob("*.txt")).read_text()
             audio = next(folder.glob("*.mp3")).read_bytes()
         self.assertEqual(len(chats), 3)
