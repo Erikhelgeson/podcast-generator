@@ -6,6 +6,13 @@ import urllib.request
 from bs4 import BeautifulSoup
 from openai import OpenAI
 
+if __package__:
+    from .audio_turns import parse_turns
+    from .realtime_audio import render as render_audio
+else:  # run.sh invokes this file directly.
+    from audio_turns import parse_turns
+    from realtime_audio import render as render_audio
+
 # --- YOUR LOGIN & API DETAILS ---
 EMAIL_ADDRESS = "erikrhelgeson@gmail.com"  # Replace with your podcast email
 APP_PASSWORD = "sypz mrlg btsy drbu"          # Replace with your App Password
@@ -244,77 +251,16 @@ def generate_podcast_script(articles_text, sports_news, country_of_day):
     except Exception as e:
         print(f"Error generating script: {e}")
         return None
+
+
 def generate_audio_podcast(script_text, output_path):
-    print("Generating AI voices for Alex and Taylor (this may take 2-3 minutes)...")
-    import re
-    
+    print("Generating AI voices for Alex and Taylor...")
     if not script_text or str(script_text).strip().lower() == "none":
         print("Error: Script text is empty or None. Cannot generate audio.")
         return
-        
-    lines = script_text.splitlines()
-    audio_chunks = []
-    
-    for idx, line in enumerate(lines):
-        line = line.strip()
-        if not line:
-            continue
-            
-        # Robustly parse speaker and spoken text using string manipulation (immune to regex errors)
-        clean = line.replace("**", "").replace("*", "").replace("__", "").replace("_", "").strip()
-        upper_clean = clean.upper()
-        speaker = None
-        text = None
-        
-        if upper_clean.startswith("ALEX"):
-            colon_idx = clean.find(":")
-            if colon_idx != -1:
-                speaker_part = clean[:colon_idx].upper()
-                if "ALEX" in speaker_part:
-                    speaker = "ALEX"
-                    text = clean[colon_idx+1:].strip()
-        elif upper_clean.startswith("TAYLOR"):
-            colon_idx = clean.find(":")
-            if colon_idx != -1:
-                speaker_part = clean[:colon_idx].upper()
-                if "TAYLOR" in speaker_part:
-                    speaker = "TAYLOR"
-                    text = clean[colon_idx+1:].strip()
-                    
-        if not speaker or not text:
-            continue
-            
-        # Clean up text (stage directions like [chuckles] or parentheses)
-        text = re.sub(r"\[.*?\]", "", text)
-        text = re.sub(r"\(.*?\)", "", text)
-        text = text.strip()
-        
-        if not text:
-            continue
-            
-        voice = "onyx" if speaker == "ALEX" else "shimmer"
-        
-        try:
-            response = client.audio.speech.create(
-                model="tts-1",
-                voice=voice,
-                input=text
-            )
-            audio_chunks.append(response.content)
-        except Exception as e:
-            print(f"Error generating audio chunk {idx}: {e}")
-            
-    if audio_chunks:
-        # Save as a single concatenated MP3 binary file
-        try:
-            with open(output_path, "wb") as f:
-                for chunk in audio_chunks:
-                    f.write(chunk)
-            print("Success! Spoken audio saved directly to iCloud!")
-        except Exception as e:
-            print(f"Error saving final MP3 file: {e}")
-    else:
-        print("Error: No audio chunks were generated. Please check that speaker formatting matches 'ALEX:' or 'TAYLOR:'.")
+
+    cost = render_audio(parse_turns(script_text), output_path)
+    print(f"Realtime audio saved. Estimated cost USD {cost:.6f}")
 
 
 def main():
