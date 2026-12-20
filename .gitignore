@@ -2,3 +2,4 @@
 .audio-deps/
 /previews/
 /.secrets/
+/podcast.log
