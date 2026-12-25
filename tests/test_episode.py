@@ -105,7 +105,7 @@ class EpisodeTests(unittest.TestCase):
                 else:
                     del fixture["news"]
                 return httpx.Response(200, json={
-                    "id": "test", "object": "chat.completion", "model": "gpt-4o-mini", "created": 1,
+                    "id": "test", "object": "chat.completion", "model": "gpt-6-luna", "created": 1,
                     "choices": [{"index": 0, "finish_reason": "stop",
                                  "message": {"role": "assistant", "content": json.dumps(fixture)}}],
                 })
@@ -153,7 +153,7 @@ class EpisodeTests(unittest.TestCase):
                          ["Second source", "METADATA_SOURCE: NPR\nVote"])
         self.assertEqual(inputs[1]["excluded_headlines"], ["The council approved a rail line."])
         self.assertNotIn("newsletter", inputs[2])
-        self.assertEqual(chats[0]["model"], "gpt-4o-mini")
+        self.assertEqual(chats[0]["model"], "gpt-6-luna")
         self.assertTrue(chats[0]["response_format"]["json_schema"]["strict"])
         self.assertNotIn("NPR", script)
         self.assertEqual(script.count("Chancellor Example"), 2)

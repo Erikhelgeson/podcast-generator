@@ -4,6 +4,9 @@ import json
 from pydantic import BaseModel
 
 
+SCRIPT_MODEL = "gpt-6-luna"
+
+
 class Philosophy(BaseModel):
     meaning: str
     example: str
@@ -125,7 +128,7 @@ or infer their views, actions or popularity. The producer supplies names.
 
 def complete(client, direction, payload, schema):
     response = client.chat.completions.parse(
-        model="gpt-4o-mini",
+        model=SCRIPT_MODEL, reasoning_effort="none",
         messages=[
             {"role": "system", "content": DIRECTION + direction},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},

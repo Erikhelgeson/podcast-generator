@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
 from src import generate_script as podcast
+from src import hosted
 from src import newsletters as inbox
 
 DAY = date(2026, 12, 20)
@@ -139,7 +140,7 @@ class RunTests(unittest.TestCase):
         self.collect.return_value = ({"a": "A", "b": "B", "c": "C"}, {"uids": ["1", "2", "3"]}, False)
         self.render_episode.return_value = "[Story]\nALEX: Lead."
         self.playable.side_effect = lambda path: path.is_file() and path.read_bytes() == b"valid"
-        self.render_audio.side_effect = lambda turns, path: path.write_bytes(b"valid")
+        self.render_audio.side_effect = lambda turns, path, *, recover: path.write_bytes(b"valid")
 
     def test_transition_and_successful_repeat(self):
         podcast.run(DAY, True)
@@ -151,12 +152,47 @@ class RunTests(unittest.TestCase):
         self.collect.assert_called_with(DAY, NEXT, {"a", "b", "c"})
         self.assertEqual(self.render_episode.call_args.kwargs["period"], "yesterday, Sunday, December 20")
 
+    @patch("os.umask")
+    @patch("time.sleep")
+    def test_hosted_build_reuses_draft_and_skips_local_publication(self, sleep, umask):
+        render = self.render_audio.side_effect
+        self.render_audio.side_effect = [TimeoutError(), None]
+        with patch.object(podcast, "publish") as publish:
+            def recover(delay):
+                self.render_audio.side_effect = render
+            sleep.side_effect = recover
+            script, audio = hosted.build_with_retries(NEXT)
+            self.assertTrue(script.exists())
+            self.assertTrue(audio.exists())
+            self.assertEqual(hosted.build(NEXT, DAY), (script, audio))
+            self.draft_episode.assert_called_once()
+            self.assertEqual(self.render_audio.call_count, 2)
+            self.collect.assert_called_once_with(DAY, NEXT, set())
+            self.mark_read.assert_not_called()
+            publish.assert_not_called()
+
+    @patch.object(podcast, "now", return_value=datetime(2026, 12, 21, 7, 31, tzinfo=inbox.EASTERN))
+    @patch("subprocess.run")
+    def test_hosted_schedule_skips_published_episode_and_recovers_missed_days(self, run, now):
+        output = podcast.STATE / "output"
+        release = {"draft": False, "tag_name": "episode-2026-12-21",
+                   "assets": [{"name": "podcast_2026_12_21.mp3", "size": 8000000, "state": "uploaded"}]}
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+            run.return_value.stdout = json.dumps([release]).encode()
+            hosted.release_plan()
+            self.assertIn("needed=false", output.read_text())
+            release["tag_name"] = "episode-2026-12-18"
+            release["assets"][0]["name"] = "podcast_2026_12_18.mp3"
+            run.return_value.stdout = json.dumps([release]).encode()
+            hosted.release_plan()
+            self.assertIn("start=2026-12-18\nneeded=true", output.read_text())
+
     def test_failed_audio_resumes_saved_script_before_marking(self):
-        self.render_audio.side_effect = lambda turns, path: path.write_bytes(b"bad")
+        self.render_audio.side_effect = lambda turns, path, *, recover: path.write_bytes(b"bad")
         with self.assertRaises(RuntimeError):
             podcast.run(NEXT)
         self.mark_read.assert_not_called()
-        self.render_audio.side_effect = lambda turns, path: path.write_bytes(b"valid")
+        self.render_audio.side_effect = lambda turns, path, *, recover: path.write_bytes(b"valid")
         podcast.run(NEXT)
         self.draft_episode.assert_called_once()
         self.mark_read.assert_called_once()
@@ -192,16 +228,52 @@ class RunTests(unittest.TestCase):
         self.assertEqual(state["start"], DAY.isoformat())
         self.assertEqual(state["processed"], ["1"])
 
-    @patch("time.sleep")
+    @patch.object(podcast, "keep_awake")
+    @patch.object(podcast, "wait_for_retry")
     @patch.object(podcast, "now")
-    def test_retries_and_final_alert(self, now, sleep):
+    def test_retries_continue_past_eight_with_one_alert(self, now, wait, awake):
         now.return_value = datetime(2026, 12, 20, 5, 55, tzinfo=inbox.EASTERN)
+        def advance(day, target):
+            now.return_value = target
+            return target.hour < 9
+        wait.side_effect = advance
         self.collect.side_effect = TimeoutError()
         self.assertEqual(podcast.scheduled(DAY), 1)
-        self.assertEqual(self.collect.call_count, 6)
-        self.assertEqual(sleep.call_count, 5)
+        self.assertEqual(self.collect.call_count, 7)
+        self.assertEqual(awake.call_count, 7)
         self.notify.assert_called_once()
         self.render_audio.assert_not_called()
+
+    @patch.object(podcast, "keep_awake")
+    @patch("time.sleep")
+    @patch.object(podcast, "now")
+    def test_resume_on_late_wake(self, now, sleep, awake):
+        now.return_value = datetime(2026, 12, 20, 8, 1, tzinfo=inbox.EASTERN)
+        def wake(seconds):
+            now.return_value += timedelta(minutes=10)
+        sleep.side_effect = wake
+        self.collect.side_effect = [TimeoutError(), self.collect.return_value]
+        self.assertEqual(podcast.scheduled(DAY), 0)
+        sleep.assert_called_once_with(15)
+        self.assertTrue(self.render_audio.call_args.kwargs["recover"])
+        self.assertEqual(self.collect.call_count, 2)
+
+    @patch("time.sleep")
+    @patch.object(podcast, "now")
+    def test_no_stale_retry_next_day(self, now, sleep):
+        start = datetime(2026, 12, 20, 23, 55, tzinfo=inbox.EASTERN)
+        now.side_effect = [start, start + timedelta(hours=1)]
+        self.assertFalse(podcast.wait_for_retry(DAY, start + timedelta(minutes=30)))
+
+    @patch("sys.argv", ["generate_script.py"])
+    @patch("os.umask")
+    @patch.object(podcast, "scheduled", side_effect=[1, 0])
+    @patch.object(podcast, "now")
+    def test_wake_after_next_scheduled_launch(self, now, scheduled, umask):
+        start = datetime(2026, 12, 20, 23, 55, tzinfo=inbox.EASTERN)
+        now.side_effect = [start, start + timedelta(hours=8)]
+        self.assertEqual(podcast.main(), 0)
+        self.assertEqual(scheduled.call_args_list, [call(DAY, False), call(NEXT)])
 
     def test_three_completed_pairs_across_gaps_months_and_repeats(self):
         unrelated = podcast.LIBRARY / "music.mp3"

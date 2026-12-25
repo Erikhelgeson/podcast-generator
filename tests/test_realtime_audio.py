@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from src import realtime_audio as audio
 from src.audio_turns import parse_turns
+from websockets.exceptions import ConnectionClosedError
 
 
 SCRIPT = """[News]
@@ -33,6 +34,19 @@ def recording(status="completed"):
 
 @patch.dict(os.environ, OPENAI_API_KEY="offline")
 class AudioTest(unittest.TestCase):
+    @patch.object(audio.sys, "platform", "linux")
+    @patch.object(audio.subprocess, "run")
+    def test_linux_backup_converts_both_voices(self, run):
+        run.return_value.stdout = b"\x01\x00" * 100
+        for voice in ("ash", "shimmer"):
+            self.assertEqual(audio.local_audio(voice, "Private text", 1.0, None),
+                             run.return_value.stdout)
+        self.assertNotEqual(run.call_args_list[0].args, run.call_args_list[2].args)
+        self.assertNotIn("Private text", str(run.call_args_list[0].args))
+        run.return_value.stdout = b"\x00\x00"
+        with self.assertRaises(RuntimeError):
+            audio.local_audio("ash", "Test", 1.0, None)
+
     @patch.object(audio, "connect")
     def test_per_voice_sessions_speed_pause_and_cost(self, connect):
         alex, taylor = MagicMock(), MagicMock()
@@ -73,4 +87,54 @@ class AudioTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Incomplete"):
                 audio.render(parse_turns(SCRIPT), path)
             self.assertEqual(path.read_bytes(), b"original")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    @patch.object(audio.time, "sleep")
+    @patch.object(audio, "connect")
+    def test_reconnect_drops_partial_audio_and_reconfigures(self, connect, sleep):
+        first, second = MagicMock(), MagicMock()
+        connect.side_effect = [first, second]
+        first.__enter__.return_value.recv.side_effect = [
+            *list(recording())[:2], ConnectionClosedError(None, None)]
+        second.__enter__.return_value.recv.side_effect = recording()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "test.mp3"
+            audio.render(parse_turns("ALEX: Hello."), path, recover=True)
+            part, = Path(str(path) + ".parts").glob("*.pcm")
+            self.assertEqual(audio.read_part(part), b"\x01\x00\x02\x00")
+            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(second.__enter__.return_value.send.call_count, 2)
+            sleep.assert_called_once_with(2)
+
+    @patch.object(audio.time, "sleep")
+    @patch.object(audio, "local_audio")
+    @patch.object(audio, "connect")
+    def test_interrupt_resume_corruption_and_changed_script(self, connect, local, sleep):
+        first = MagicMock()
+        first.__enter__.return_value.recv.side_effect = recording()
+        connect.side_effect = [first, TimeoutError(), TimeoutError(), TimeoutError()]
+        local.side_effect = OSError()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "test.mp3"
+            with self.assertRaises(OSError):
+                audio.render(parse_turns(SCRIPT), path, recover=True)
+            self.assertFalse(path.exists())
+            self.assertEqual(connect.call_count, 4)
+            self.assertEqual(local.call_args.args[0], "shimmer")
+            connect.side_effect = TimeoutError()
+            local.side_effect = None
+            local.return_value = b"\x01\x00" * 2400
+            local.reset_mock()
+            audio.render(parse_turns(SCRIPT), path, recover=True)
+            self.assertEqual([c.args[0] for c in local.call_args_list], ["shimmer", "ash"])
+            self.assertEqual(connect.call_count, 7)
+            local.reset_mock()
+            audio.render(parse_turns(SCRIPT), path, recover=True)
+            local.assert_not_called()
+            self.assertEqual(connect.call_count, 7)
+            part = next(Path(str(path) + ".parts").glob("0001-*.pcm"))
+            part.write_bytes(b"corrupt")
+            audio.render(parse_turns(SCRIPT.replace("Next.", "Changed.")), path, recover=True)
+            self.assertEqual([c.args[1] for c in local.call_args_list], ["The headline.", "Changed."])
+            audio.clear_parts(path)
             self.assertEqual(list(path.parent.iterdir()), [path])

@@ -5,8 +5,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.request
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -19,14 +21,14 @@ if __package__:
     from .episode import draft_episode, render_episode
     from .leaders import current_leader
     from .philosophy import daily_reading
-    from .realtime_audio import render as render_audio
+    from .realtime_audio import clear_parts, render as render_audio
 else:  # run.sh invokes this file directly.
     from newsletters import EASTERN, collect, mark_read
     from audio_turns import parse_turns
     from episode import draft_episode, render_episode
     from leaders import current_leader
     from philosophy import daily_reading
-    from realtime_audio import render as render_audio
+    from realtime_audio import clear_parts, render as render_audio
 
 
 def fetch_sports_news():
@@ -112,13 +114,23 @@ def files(day, folder=None):
 def playable(path):
     if not path.is_file() or path.stat().st_size < 16000:
         return False
+    if sys.platform.startswith("linux"):
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_name,duration", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=15)
+        if result.returncode:
+            return False
+        streams = json.loads(result.stdout).get("streams", [])
+        return bool(streams and streams[0].get("codec_name") == "mp3"
+                    and float(streams[0].get("duration", 0)) >= 1)
     result = subprocess.run(["/usr/bin/afinfo", str(path)], capture_output=True, text=True, timeout=15)
     duration = re.search(r"estimated duration:\s*([\d.]+)", result.stdout)
     return (result.returncode == 0 and "MPG3" in result.stdout and duration is not None
             and float(duration[1]) >= 1)
 
 
-def prepare(day, transition, state):
+def prepare(day, transition, state, *, before_draft=None):
     start = date.fromisoformat(state["start"])
     stop = day + timedelta(days=1) if transition else day
     articles, flags, partial = collect(start, stop, set(state["processed"]))
@@ -132,6 +144,8 @@ def prepare(day, transition, state):
     country = get_country_of_the_day(day)
     reading = daily_reading(day)
     print(f"Drafting {day} with {len(articles)} newsletters and a spotlight on {country['name']}")
+    if before_draft:
+        before_draft(day)
     episode = draft_episode(OpenAI(timeout=100), list(articles.values()), sports, country, reading)
     leader = current_leader(country, day)
     yesterday = day - timedelta(days=1)
@@ -202,13 +216,17 @@ def run(day, transition=False):
         if not restoring and (state.get("draft", {}).get("day") != day.isoformat() or not script.exists()):
             prepare(day, transition, state)
         print(f"Rendering {audio.name}")
-        cost = render_audio(parse_turns(script.read_text()), audio)
+        cost = render_audio(parse_turns(script.read_text()), audio, recover=True)
         if not playable(audio):
             raise RuntimeError("MP3 failed validation")
         print(f"Validated {audio.name}. Estimated audio cost USD {cost:.4f}")
         if not restoring:
             finish(state)
     publish(state)
+    try:
+        clear_parts(audio)
+    except OSError:
+        print("Could not remove local audio checkpoints.")
     acknowledge(state)
 
 
@@ -256,12 +274,36 @@ def publish(state):
         log(f"Retired {len(days) - KEEP_EPISODES} older episode(s)")
 
 
-def scheduled(day, transition=False):
-    remaining = iter(RETRIES)
+@contextmanager
+def keep_awake():
+    with subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())]) as guard:
+        try:
+            yield
+        finally:
+            guard.terminate()
+
+
+def wait_for_retry(day, target):
+    # A single long sleep can continue counting down after macOS wakes.
+    # Recheck wall time and retry early when the computer was suspended.
+    previous = now()
+    while previous.date() == day and previous < target:
+        time.sleep(min(15, (target - previous).total_seconds()))
+        current = now()
+        if (current - previous).total_seconds() > 45:
+            return current.date() == day
+        previous = current
+    return previous.date() == day
+
+
+def scheduled(day, transition=False, *, task=None):
+    task = task or run
+    alerted = False
     while True:
         try:
             log(f"Starting episode for {day}")
-            run(day, transition)
+            with keep_awake():
+                task(day, transition)
             log(f"Episode for {day} complete")
             return 0
         except Exception as exc:
@@ -271,14 +313,19 @@ def scheduled(day, transition=False):
                 frame = frame.tb_next
             log(f"Failed at {frame.tb_frame.f_code.co_name}:{frame.tb_lineno} ({type(exc).__name__})")
         current = now()
-        for hour, minute in remaining:
+        if current.date() != day:
+            return 1
+        for hour, minute in RETRIES:
             target = datetime(day.year, day.month, day.day, hour, minute, tzinfo=EASTERN)
             if target > current:
-                log(f"Retry scheduled for {target:%H:%M %Z}")
-                time.sleep((target - current).total_seconds())
                 break
         else:
-            notify()
+            if not alerted:
+                notify()
+                alerted = True
+            target = current + timedelta(minutes=30)
+        log(f"Retry scheduled for {target:%H:%M %Z} or on wake today")
+        if not wait_for_retry(day, target):
             return 1
 
 
@@ -298,7 +345,13 @@ def main():
         except BlockingIOError:
             log("Another podcast run is active.")
             return 0
-        return scheduled(day, args.transition)
+        result = scheduled(day, args.transition)
+        # If the Mac slept through the next launch time while this process
+        # held the lock, launchd may have coalesced the two scheduled starts.
+        current = now()
+        if current.date() > day and (current.hour, current.minute) >= (5, 55):
+            return scheduled(current.date())
+        return result
 
 
 if __name__ == "__main__":
